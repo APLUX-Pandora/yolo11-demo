@@ -1,0 +1,39 @@
+#!/bin/bash
+# 01 Quick start: detect persons in a video file on the board and watch the result on your computer.
+# One straight-line three-element serial pipeline, served as an RTSP stream by the board:
+#   video file (looped) -> hardware decoder (NV12 GBM) -> queue -> pandorayolo11preproc (Adreno EGL)
+#     -> queue -> pandorayolo11infer (QNN NPU) -> queue -> pandorayolo11post -> pandoraoverlay -> encoder -> RTSP
+#   Hardware-decoded NV12 ($HW_CAPS) feeds pandorayolo11preproc directly for unified EGL zero-copy preprocessing (QTI Adreno / Mesa Freedreno)
+#   (with automatic CPU NEON fallback on non-GBM/system memory); do not insert videoconvert to RGB.
+#   usage:  gstreamer/examples/01_quick_start.sh [INPUT.mp4=samples/videos/pedestrian_area.mp4]
+#   watch:  open rtsp://<board-ip>:8554/detect in VLC (Media > Open Network Stream) or with
+#           ffplay -rtsp_transport tcp rtsp://<board-ip>:8554/detect; the pipeline starts when a player connects,
+#           so open it in one player at a time. Ctrl-C stops the server.
+#   env:    MODEL (default: models/yolo11s), PRECISION (default: w8a8), CLASS_ID (default: 0 = person; -1 = all),
+#           INTERVAL (default: 0 = every frame), BACKEND (auto|egl|cpu, default: auto),
+#           OVERLAY (default: pandoraoverlay), PORT (default: 8554)
+#   you should see: `Serving rtsp://<board-ip>:8554/detect ...`; the player shows the video with persons boxed
+set -eu
+. "$(dirname "$0")/_common.sh"
+IN=${1:-samples/videos/pedestrian_area.mp4}; PORT=${PORT:-8554}
+INTERVAL=${INTERVAL:-0}; BACKEND=${BACKEND:-auto}
+loop_source "$IN"
+PIPELINE="$SRC ! $H264_DEC ! $HW_CAPS \
+  ! queue ! pandorayolo11preproc backend=$BACKEND interval=$INTERVAL \
+  ! queue ! pandorayolo11infer model=\"$MODEL\" precision=$PRECISION \
+  ! queue ! pandorayolo11post class-id=$CLASS_ID ! $OVERLAY \
+  ! $H264_ENC $(h264_enc_rtsp_opts 4000000) ! h264parse ! rtph264pay name=pay0 pt=96 config-interval=1"
+PREFLIGHT_LOG=$(mktemp)
+if ! gst-launch-1.0 -q videotestsrc num-buffers=1 ! video/x-raw,format=NV12,width=640,height=480 \
+    ! queue ! pandorayolo11preproc backend="$BACKEND" \
+    ! queue ! pandorayolo11infer model="$MODEL" precision="$PRECISION" \
+    ! queue ! pandorayolo11post class-id="$CLASS_ID" ! fakesink > "$PREFLIGHT_LOG" 2>&1; then
+  echo "Model preflight failed (MODEL=$MODEL PRECISION=$PRECISION):" >&2
+  show_errors "$PREFLIGHT_LOG"
+  grep -qE "ERROR|error:|refused|not licensed" "$PREFLIGHT_LOG" || cat "$PREFLIGHT_LOG" >&2
+  rm -f "$PREFLIGHT_LOG"
+  exit 1
+fi
+rm -f "$PREFLIGHT_LOG"
+echo "Serving rtsp://$(board_ip):$PORT/detect (on the board itself: rtsp://127.0.0.1:$PORT/detect); Ctrl-C stops"
+serve_rtsp "$PORT" /detect "( $PIPELINE )"
