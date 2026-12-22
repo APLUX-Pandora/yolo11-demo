@@ -24,6 +24,17 @@ if [ "$BOARD_STACK" = "qti" ]; then
   : "${HW_CAPS:=video/x-raw(memory:GBM),format=NV12}"   # decoder output kept in GBM hardware buffers
 else
   : "${H264_DEC:=v4l2h264dec}"                          # mainline V4L2 hardware H.264 decoder (outputs DMA-BUF NV12)
+  # QCS6490 (soc_id 497/498) iris_vpu driver leaks msm_vidc sessions & hits DMA-BUF UAF when mixing v4l2h264dec + v4l2h264enc.
+  # Keep hardware decode and fall back to lightweight software H.264 encode when x264enc is available.
+  if [ -z "${H264_ENC:-}" ] && [ -r /sys/devices/soc0/soc_id ]; then
+    case "$(tr -d ' \t\r\n' < /sys/devices/soc0/soc_id 2>/dev/null)" in
+      497|498)
+        if gst-inspect-1.0 x264enc >/dev/null 2>&1; then
+          H264_ENC="x264enc"
+        fi
+        ;;
+    esac
+  fi
   : "${H264_ENC:=v4l2h264enc}"                          # mainline V4L2 hardware H.264 encoder
   : "${JPEG_ENC:=jpegenc}"                              # standard JPEG encoder
   : "${CONVERTER:=videoscale}"                          # standard scaler
@@ -41,6 +52,8 @@ h264_enc_opts() {
     printf 'control-rate=constant target-bitrate=%s' "$br"
   elif [ "$H264_ENC" = "v4l2h264enc" ]; then
     printf 'extra-controls=controls,video_bitrate=%s' "$br"
+  elif [ "$H264_ENC" = "x264enc" ]; then
+    printf 'tune=zerolatency speed-preset=ultrafast key-int-max=30 threads=2 bitrate=%s' "$((br / 1000))"
   fi
 }
 

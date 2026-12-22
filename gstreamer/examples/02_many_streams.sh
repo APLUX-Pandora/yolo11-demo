@@ -29,7 +29,17 @@ for i in $DETECT; do
 done
 loop_source "$IN"
 G=2; while [ $((G * G)) -lt "$N" ]; do G=$((G + 1)); done   # smallest square grid that holds N
-W=1920; H=1080; TW=$((W / G / 2 * 2)); TH=$((H / G / 2 * 2))
+_is_qcs6490() {
+  local soc_id
+  soc_id=$(cat /sys/devices/soc0/soc_id 2>/dev/null) || return 1
+  [ "$soc_id" = "497" ] || [ "$soc_id" = "498" ]
+}
+if _is_qcs6490; then
+  W=1280; H=720; BR=6000000
+else
+  W=1920; H=1080; BR=8000000
+fi
+TW=$((W / G / 2 * 2)); TH=$((H / G / 2 * 2))
 ulimit -n 65536   # each hardware decoder opens many file descriptors
 read -r -a QUEUE_ARR <<< "$QUEUE"
 read -r -a COMPOSER_ARR <<< "$COMPOSER"
@@ -54,10 +64,11 @@ MIX_CAPS="${HW_CAPS},width=$W,height=$H"
 if [ "${BOARD_STACK:-}" = "v4l2" ]; then
   MIX_CAPS="${MIX_CAPS},framerate=30/1,colorimetry=bt601"
 fi
+read -r -a _ENC_OPTS <<< "$(h264_enc_rtsp_opts "$BR")"
 P+=(
   ! "$MIX_CAPS"
   ! "${QUEUE_ARR[@]}"
-  ! "${H264_ENC_ARR[@]}" $(h264_enc_rtsp_opts 8000000)
+  ! "${H264_ENC_ARR[@]}" ${_ENC_OPTS[@]+"${_ENC_OPTS[@]}"}
   ! h264parse
   ! rtph264pay pt=96 config-interval=1
   ! udpsink host=127.0.0.1 "port=$UDP_PORT" sync=true
@@ -77,24 +88,67 @@ for i in $(seq 0 $((N-1))); do
 done
 RTP="application/x-rtp,media=video,clock-rate=90000,encoding-name=H264,payload=96"
 
-gst-launch-1.0 -e "${P[@]}" > "$LOG" 2>&1 & pipeline=$!
+gst-launch-1.0 "${P[@]}" > "$LOG" 2>&1 & pipeline=$!
 ( serve_rtsp "$PORT" /overview "( udpsrc port=$UDP_PORT caps=$RTP ! rtph264depay ! h264parse ! rtph264pay name=pay0 pt=96 config-interval=1 )" ) \
   > rtsp_server.log 2>&1 & server=$!
-stop() { kill -INT $pipeline 2> /dev/null; kill $server 2> /dev/null; sleep 2; kill -KILL $pipeline $server 2> /dev/null; }
+STOPPING=0
+sleeper=""
+stop() {
+  [ "$STOPPING" -eq 1 ] && return 0
+  STOPPING=1
+  trap '' INT TERM
+  if [ -n "$sleeper" ]; then
+    kill "$sleeper" 2> /dev/null || true
+    wait "$sleeper" 2> /dev/null || true
+    sleeper=""
+  fi
+  kill -INT "$pipeline" 2> /dev/null || true
+  kill "$server" 2> /dev/null || true
+  for _ in $(seq 1 150); do
+    kill -0 "$pipeline" 2> /dev/null || break
+    sleep 0.1
+  done
+  if kill -0 "$pipeline" 2> /dev/null; then
+    kill -TERM "$pipeline" 2> /dev/null || true
+    for _ in $(seq 1 50); do
+      kill -0 "$pipeline" 2> /dev/null || break
+      sleep 0.1
+    done
+  fi
+  if kill -0 "$pipeline" 2> /dev/null; then
+    kill -KILL "$pipeline" 2> /dev/null || true
+  fi
+  for _ in $(seq 1 20); do
+    kill -0 "$server" 2> /dev/null || break
+    sleep 0.1
+  done
+  if kill -0 "$server" 2> /dev/null; then
+    kill -KILL "$server" 2> /dev/null || true
+  fi
+  wait "$pipeline" 2> /dev/null || true
+  wait "$server" 2> /dev/null || true
+}
 check_server() {
-  if ! kill -0 $server 2> /dev/null; then
+  if ! kill -0 "$server" 2> /dev/null; then
     stop; echo "The RTSP server stopped; see rtsp_server.log" >&2
     [ -s rtsp_server.log ] && cat rtsp_server.log >&2
     exit 1
   fi
 }
 trap 'stop; exit 0' INT TERM
-sleep 1
+sleep 1 &
+sleeper=$!
+wait "$sleeper" 2> /dev/null || true
+sleeper=""
 check_server
 echo "Serving $N streams at rtsp://$(board_ip):$PORT/overview (on the board itself: rtsp://127.0.0.1:$PORT/overview); Ctrl-C stops"
 cpu() { awk '/^cpu /{print $2+$3+$4+$5+$6+$7+$8, $5+$6}' /proc/stat; }
 c0=$(cpu)
-while sleep 5; do
+while true; do
+  sleep 5 &
+  sleeper=$!
+  wait "$sleeper" 2> /dev/null || true
+  sleeper=""
   if ! kill -0 $pipeline 2> /dev/null || grep -q "^ERROR:" "$LOG"; then
     stop; echo "The pipeline stopped; see $LOG" >&2
     grep -q "Codec2 encountered" "$LOG" && echo "The device ran out of hardware video decoder sessions; reduce N." >&2

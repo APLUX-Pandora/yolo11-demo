@@ -18,6 +18,7 @@ Pick the device folder for your device's SoC and a precision:
 | QCS9075 (Dragonwing IQ9) | `qcs9075` | `w8a8` |
 | QCS8625 | `qcs8625` | `w8a8` |
 | QCS8275 (Dragonwing IQ8) | `qcs8275` | `w8a8` |
+| QCS6490 | `qcs6490` | `w8a8` |
 
 ## Download
 

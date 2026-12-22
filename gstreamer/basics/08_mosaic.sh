@@ -11,7 +11,9 @@ TW=$((W / G)); TH=$((H / G))
 ulimit -n 65536   # each decoder opens many file descriptors
 P="$COMPOSER name=mix background=$COMPOSER_BG $COMPOSER_OPTS"
 for i in $(seq 0 $((N - 1))); do P="$P $(composer_pad_opts "$i" "$(( (i % G) * TW ))" "$(( (i / G) * TH ))" "$TW" "$TH")"; done
-P="$P ! $HW_CAPS,width=$W,height=$H,framerate=30/1 ! $QUEUE"
+MIX_CAPS="$HW_CAPS,width=$W,height=$H,framerate=30/1"
+[ "$BOARD_STACK" = "v4l2" ] && MIX_CAPS="$MIX_CAPS,colorimetry=bt601"
+P="$P ! $MIX_CAPS ! $QUEUE"
 P="$P ! $H264_ENC $(h264_enc_opts "$BR") ! h264parse ! mp4mux ! filesink location=$OUT"
 for i in $(seq 0 $((N - 1))); do
   P="$P filesrc location=$IN ! qtdemux ! h264parse ! $H264_DEC ! $HW_CAPS ! $QUEUE ! mix.sink_$i"

@@ -42,12 +42,28 @@ INTERVAL_MIN = 0
 INTERVAL_MAX = 1000
 DEFAULT_INTERVAL = 0
 LIVE_QUEUE = "queue max-size-buffers=1 leaky=downstream"
-OVERVIEW = (1920, 1080)
+
+
+def _is_qcs6490():
+    """Return True on QCS6490/QCM6490 (soc_id 497/498)."""
+    try:
+        return int(Path("/sys/devices/soc0/soc_id").read_text().strip()) in (497, 498)
+    except (OSError, ValueError):
+        return False
+
+
+def _has_gst_element(name):
+    Gst.init(None)
+    return Gst.ElementFactory.find(name) is not None
+
+
+OVERVIEW = (1280, 720) if _is_qcs6490() else (1920, 1080)
 QUEUE = "queue max-size-buffers=2 max-size-bytes=0 max-size-time=0"
 # Hardware H.264 encoder settings: constant bit rate and an IDR frame every 30 frames, so players can join
 # within about a second. These property names are those of qtic2venc on this image.
 ENCODE_QTI = "control-rate=constant idr-interval=30 target-bitrate={bitrate}"
 ENCODE_V4L2 = "extra-controls=controls,video_bitrate={bitrate}"
+ENCODE_X264 = "tune=zerolatency speed-preset=ultrafast key-int-max=30 threads=2 bitrate={bitrate_kbps}"
 OUTPUTS = {"overview": 8_000_000, "zoom": 6_000_000}
 
 
@@ -161,11 +177,21 @@ class Worker:
         # meta:GstVideoOverlayComposition caps that qtivcomposer rejects.
         hw = p["HW_CAPS"]
         nv12 = "video/x-raw,format=NV12"
-        enc_tpl = ENCODE_QTI if p["H264_ENC"] == "qtic2venc" else ENCODE_V4L2
-        enc = {name: f"{p['H264_ENC']} {enc_tpl.format(bitrate=rate)} ! h264parse config-interval=-1 "
-                     f"! video/x-h264,stream-format=byte-stream,alignment=au "
-                     f"! appsink name={name} sync=true max-buffers=4 drop=false emit-signals=true"
-               for name, rate in OUTPUTS.items()}
+        # On QCS6490 (iris_vpu), running two concurrent v4l2h264enc sessions alongside 8 v4l2h264dec
+        # sessions hits a kernel refcount UAF in msm_vb2_dmabuf_ops_mmap and leaks msm_vidc sessions.
+        # Keep all 8 inputs on hardware v4l2h264dec and encode the two RTSP outputs with x264enc.
+        use_x264 = p["H264_ENC"] == "x264enc" or (p["H264_ENC"] == "v4l2h264enc" and _is_qcs6490() and _has_gst_element("x264enc"))
+        if use_x264:
+            enc = {name: f"x264enc {ENCODE_X264.format(bitrate_kbps=rate // 1000)} ! h264parse config-interval=-1 "
+                         f"! video/x-h264,stream-format=byte-stream,alignment=au "
+                         f"! appsink name={name} sync=true max-buffers=4 drop=false emit-signals=true"
+                   for name, rate in OUTPUTS.items()}
+        else:
+            enc_tpl = ENCODE_QTI if p["H264_ENC"] == "qtic2venc" else ENCODE_V4L2
+            enc = {name: f"{p['H264_ENC']} {enc_tpl.format(bitrate=rate)} ! h264parse config-interval=-1 "
+                         f"! video/x-h264,stream-format=byte-stream,alignment=au "
+                         f"! appsink name={name} sync=true max-buffers=4 drop=false emit-signals=true"
+                   for name, rate in OUTPUTS.items()}
         parts = [f"pandorayolo11preproc name=pre{k} interval={self.interval} ! {QUEUE} "
                  f"! pandorayolo11infer name=inf{k} model=\"{d['model']}\" precision={d['precision']} ! {QUEUE} "
                  f"! pandorayolo11post name=post{k} class-id={d['class_id']} score-threshold={c['score_threshold']} post-messages=true"
@@ -188,8 +214,10 @@ class Worker:
                  # stream; the frames and their timestamps are untouched. No queue before the encoder: the
                  # hardware decoders reuse their few output buffers, and a frame held too long on this
                  # branch is overwritten by a later one (the zoom then jumps back and forth).
-                 (f"input-selector name=sel sync-streams=false ! capssetter caps=video/x-raw,framerate=30/1 "
-                  f"! {enc['zoom']}")]
+                 ("input-selector name=sel sync-streams=false ! capssetter caps=video/x-raw,framerate=30/1 "
+                  + ("! videoconvert ! video/x-raw,format=I420 ! videoconvert ! video/x-raw,format=NV12,colorimetry=bt601 "
+                     if p["H264_ENC"] == "v4l2h264enc" and not use_x264 else "")
+                  + f"! {enc['zoom']}")]
         for i, item in enumerate(self.inputs):
             if item["kind"] == "file":
                 src = (f'multifilesrc name=src{i} loop=true '
@@ -318,7 +346,12 @@ class Worker:
         for k, d in enumerate(self.detectors):
             if name in (f"pre{k}", f"inf{k}", f"post{k}"):
                 name = f"{d['name']} {d['precision']}"
-        note = " (the board decodes at most 16 streams at a time)" if "Codec2" in err.message else ""
+        if "Codec2" in err.message:
+            note = " (the board decodes at most 16 streams at a time)"
+        elif "Failed to allocate" in err.message or "Failed to process frame" in err.message:
+            note = " (hardware video memory or capacity exceeded; reduce the number of streams or video resolution)"
+        else:
+            note = ""
         return f"{name}: {err.message}{note}"
 
     def run(self, rtsp_port):
